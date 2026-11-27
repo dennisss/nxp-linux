@@ -2136,8 +2136,17 @@ static int dpaa2_switch_port_bridge_leave(struct net_device *netdev)
 	port_priv->learn_ena = false;
 
 	/* Add the VLAN 1 as PVID when not under a bridge. We need this since
-	 * the dpaa2 switch interfaces are not capable to be VLAN unaware
+	 * the dpaa2 switch interfaces are not capable to be VLAN unaware.
+	 * Recreate VLAN 1 in hardware if all ports previously deleted it.
 	 */
+	if (!ethsw->vlans[DEFAULT_VLAN_ID]) {
+		err = dpaa2_switch_add_vlan(port_priv, DEFAULT_VLAN_ID);
+		if (err)
+			return err;
+
+		ethsw->vlans[DEFAULT_VLAN_ID] |= ETHSW_VLAN_GLOBAL;
+	}
+
 	return dpaa2_switch_port_add_vlan(port_priv, DEFAULT_VLAN_ID,
 					  BRIDGE_VLAN_INFO_UNTAGGED | BRIDGE_VLAN_INFO_PVID);
 }
@@ -3290,13 +3299,21 @@ static void dpaa2_switch_remove(struct fsl_mc_device *sw_dev)
 
 	dpaa2_switch_teardown_irqs(sw_dev);
 
-	dpsw_disable(ethsw->mc_io, 0, ethsw->dpsw_handle);
-
-	for (i = 0; i < ethsw->sw_attr.num_ifs; i++) {
+	/* Unregister ports in reverse order while the switch is still enabled:
+	 * 1) Bridge/switchdev teardown during unregister_netdev() issues
+	 *    dpsw_vlan_add_if() / dpsw_if_set_tci() commands that fail if
+	 *    dpsw_disable() has already been called.
+	 * 2) The shared NAPI instances are attached to ports[0]->netdev, so
+	 *    ports[0] must be unregistered and freed last once all other ports
+	 *    have closed and ethsw->napi_users reaches 0.
+	 */
+	for (i = ethsw->sw_attr.num_ifs - 1; i >= 0; i--) {
 		port_priv = ethsw->ports[i];
 		unregister_netdev(port_priv->netdev);
 		dpaa2_switch_remove_port(ethsw, i);
 	}
+
+	dpsw_disable(ethsw->mc_io, 0, ethsw->dpsw_handle);
 
 	kfree(ethsw->fdbs);
 	kfree(ethsw->filter_blocks);

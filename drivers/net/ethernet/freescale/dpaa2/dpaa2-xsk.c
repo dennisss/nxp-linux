@@ -404,8 +404,8 @@ bool dpaa2_xsk_tx(struct dpaa2_eth_priv *priv,
 	percpu_extras = this_cpu_ptr(priv->percpu_extras);
 	fds = (this_cpu_ptr(priv->fd))->array;
 
-	/* Use the FQ with the same idx as the affine CPU */
-	fq = &priv->fq[ch->nctx.desired_cpu];
+	/* Use the TX confirmation FQ matching this channel index (works on any CPU affinity) */
+	fq = &priv->fq[ch->idx];
 
 	batch = xsk_tx_peek_release_desc_batch(ch->xsk_pool, budget);
 	if (!batch)

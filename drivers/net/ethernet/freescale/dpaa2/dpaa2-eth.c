@@ -2876,7 +2876,7 @@ static int dpaa2_eth_xdp_xmit(struct net_device *net_dev, int n,
 	if (!netif_running(net_dev))
 		return -ENETDOWN;
 
-	fq = &priv->fq[smp_processor_id()];
+	fq = &priv->fq[smp_processor_id() % dpaa2_eth_queue_count(priv)];
 	xdp_redirect_fds = &fq->xdp_redirect_fds;
 	fds = xdp_redirect_fds->fds;
 
@@ -3196,6 +3196,7 @@ static int dpaa2_eth_setup_dpio(struct dpaa2_eth_priv *priv)
 			goto err_alloc_ch;
 		}
 
+		channel->idx = priv->num_channels;
 		priv->channel[priv->num_channels] = channel;
 
 		nctx = &channel->nctx;
@@ -4886,6 +4887,104 @@ static int dpaa2_eth_set_dt_mac_addr(struct dpaa2_eth_priv *priv)
 	return 0;
 }
 
+static ssize_t cpu_affinity_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct net_device *net_dev = dev_get_drvdata(dev);
+	struct dpaa2_eth_priv *priv = netdev_priv(net_dev);
+
+	return sysfs_emit(buf, "%*pbl\n", cpumask_pr_args(&priv->dpio_cpumask));
+}
+
+static ssize_t cpu_affinity_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct net_device *net_dev = dev_get_drvdata(dev);
+	struct dpaa2_eth_priv *priv = netdev_priv(net_dev);
+	struct dpcon_notification_cfg dpcon_notif_cfg;
+	struct dpaa2_eth_channel *ch;
+	cpumask_t new_mask, applied_mask;
+	int i, cpu, err = 0;
+	bool was_up;
+
+	if (cpulist_parse(buf, &new_mask))
+		return -EINVAL;
+
+	cpumask_and(&new_mask, &new_mask, cpu_online_mask);
+	if (cpumask_weight(&new_mask) < priv->num_channels)
+		return -EINVAL;
+
+	/* Pre-validate that every target CPU has an affine DPIO portal */
+	i = 0;
+	for_each_cpu(cpu, &new_mask) {
+		if (!dpaa2_io_service_select(cpu))
+			return -ENODEV;
+		if (++i == priv->num_channels)
+			break;
+	}
+
+	rtnl_lock();
+	was_up = netif_running(net_dev);
+	if (was_up)
+		dev_close(net_dev);
+
+	cpumask_clear(&applied_mask);
+	i = 0;
+	for_each_cpu(cpu, &new_mask) {
+		ch = priv->channel[i];
+		dpaa2_io_service_deregister(ch->dpio, &ch->nctx, dev);
+
+		ch->nctx.desired_cpu = cpu;
+		ch->dpio = dpaa2_io_service_select(cpu);
+		err = dpaa2_io_service_register(ch->dpio, &ch->nctx, dev);
+		if (err) {
+			netdev_err(net_dev,
+				   "dpaa2_io_service_register(cpu %d) failed (%d)\n",
+				   cpu, err);
+			goto out_reopen;
+		}
+
+		dpcon_notif_cfg.dpio_id = ch->nctx.dpio_id;
+		dpcon_notif_cfg.priority = 0;
+		dpcon_notif_cfg.user_ctx = ch->nctx.qman64;
+		err = dpcon_set_notification(priv->mc_io, 0,
+					     ch->dpcon->mc_handle,
+					     &dpcon_notif_cfg);
+		if (err) {
+			netdev_err(net_dev,
+				   "dpcon_set_notification(cpu %d) failed (%d)\n",
+				   cpu, err);
+			goto out_reopen;
+		}
+
+		cpumask_set_cpu(cpu, &applied_mask);
+		if (++i == priv->num_channels)
+			break;
+	}
+
+	cpumask_copy(&priv->dpio_cpumask, &applied_mask);
+	for (i = 0; i < priv->num_fqs; i++)
+		priv->fq[i].target_cpu = priv->fq[i].channel->nctx.desired_cpu;
+	update_xps(priv);
+
+	netdev_info(net_dev, "Updated DPIO/channel CPU affinity to %*pbl\n",
+		    cpumask_pr_args(&priv->dpio_cpumask));
+
+out_reopen:
+	if (was_up) {
+		int open_err = dev_open(net_dev, NULL);
+
+		if (open_err && !err)
+			err = open_err;
+	}
+	rtnl_unlock();
+
+	return err ? err : count;
+}
+
+static DEVICE_ATTR_RW(cpu_affinity);
+
 static int dpaa2_eth_probe(struct fsl_mc_device *dpni_dev)
 {
 	struct device *dev;
@@ -5063,6 +5162,9 @@ static int dpaa2_eth_probe(struct fsl_mc_device *dpni_dev)
 #endif
 
 	dpaa2_eth_dl_register(priv);
+	err = device_create_file(dev, &dev_attr_cpu_affinity);
+	if (err)
+		dev_warn(dev, "Failed to create cpu_affinity sysfs entry (%d)\n", err);
 	dev_info(dev, "Probed interface %s\n", net_dev->name);
 	return 0;
 
@@ -5121,6 +5223,7 @@ static void dpaa2_eth_remove(struct fsl_mc_device *ls_dev)
 	net_dev = dev_get_drvdata(dev);
 	priv = netdev_priv(net_dev);
 
+	device_remove_file(dev, &dev_attr_cpu_affinity);
 	dpaa2_eth_dl_unregister(priv);
 
 #ifdef CONFIG_DEBUG_FS
@@ -5196,8 +5299,8 @@ static int __init dpaa2_eth_driver_init(void)
 
 static void __exit dpaa2_eth_driver_exit(void)
 {
-	dpaa2_eth_dbg_exit();
 	fsl_mc_driver_unregister(&dpaa2_eth_driver);
+	dpaa2_eth_dbg_exit();
 }
 
 module_init(dpaa2_eth_driver_init);
